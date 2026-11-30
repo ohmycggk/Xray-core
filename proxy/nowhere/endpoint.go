@@ -14,7 +14,6 @@ import (
 	"github.com/xtls/xray-core/proxy/nowhere/core/nw2/carrier/tcptls"
 	"github.com/xtls/xray-core/proxy/nowhere/core/nw2/wire"
 	"github.com/xtls/xray-core/transport/internet"
-	"github.com/xtls/xray-core/transport/internet/finalmask"
 	"github.com/xtls/xray-core/transport/internet/stat"
 )
 
@@ -162,10 +161,8 @@ func (d xrayDialer) dialBoundUDP(ctx context.Context, address string) (stdnet.Co
 func unwrapPacketConn(conn stdnet.Conn) (stdnet.PacketConn, stdnet.Addr, error) {
 	conn = stat.TryUnwrapStatsConn(conn)
 	switch c := conn.(type) {
-	case *internet.PacketConnWrapper:
+	case *xnet.PacketConnWrapper:
 		return c.PacketConn, c.Dest, nil
-	case *finalmask.PacketConnWrapper:
-		return c.PacketConn, c.RemoteAddr(), nil
 	default:
 		if pc, ok := conn.(stdnet.PacketConn); ok {
 			return pc, conn.RemoteAddr(), nil
