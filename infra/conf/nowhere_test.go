@@ -246,3 +246,68 @@ func TestNowhereJSONConfigDialPolicy(t *testing.T) {
 		})
 	}
 }
+
+func TestNowhereJSONConfigV3MorphCipherGradeAndEgress(t *testing.T) {
+	client := new(conf.NowhereClientConfig)
+	if err := json.Unmarshal([]byte(`{
+		"address": "example.com",
+		"port": 443,
+		"password": "`+nw3Key+`",
+		"net": "udp",
+		"morph": true,
+		"cipher": "aes",
+		"grade": "core"
+	}`), client); err != nil {
+		t.Fatal(err)
+	}
+	builtClient, err := client.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ep := builtClient.(*nowhere.ClientConfig).GetEndpoint()
+	if ep.GetNet() != "udp" || ep.GetCipher() != "aes" || ep.GetGrade() != "core" {
+		t.Fatalf("endpoint = net:%q cipher:%q grade:%q", ep.GetNet(), ep.GetCipher(), ep.GetGrade())
+	}
+
+	server := new(conf.NowhereServerConfig)
+	if err := json.Unmarshal([]byte(`{
+		"password": "`+nw3Key+`",
+		"net": "tcp",
+		"egress": true,
+		"morph": false,
+		"cipher": "chacha",
+		"grade": "core"
+	}`), server); err != nil {
+		t.Fatal(err)
+	}
+	builtServer, err := server.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc := builtServer.(*nowhere.ServerConfig)
+	if !sc.GetEgress() || sc.GetNet() != "tcp" || sc.GetCipher() != "chacha" || sc.GetGrade() != "core" {
+		t.Fatalf("server = egress:%v net:%q cipher:%q grade:%q", sc.GetEgress(), sc.GetNet(), sc.GetCipher(), sc.GetGrade())
+	}
+
+	egress := new(conf.NowhereEgressConfig)
+	if err := json.Unmarshal([]byte(`{
+		"address": "portal.example.com",
+		"port": 2080,
+		"password": "`+nw3Key+`",
+		"net": "tcp",
+		"morph": true,
+		"cipher": "aes",
+		"grade": "core",
+		"allowInsecure": true
+	}`), egress); err != nil {
+		t.Fatal(err)
+	}
+	builtEgress, err := egress.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ec := builtEgress.(*nowhere.EgressConfig)
+	if ec.GetNet() != "tcp" || ec.GetCipher() != "aes" || ec.GetGrade() != "core" || !ec.GetMorph() {
+		t.Fatalf("egress = net:%q morph:%v cipher:%q grade:%q", ec.GetNet(), ec.GetMorph(), ec.GetCipher(), ec.GetGrade())
+	}
+}

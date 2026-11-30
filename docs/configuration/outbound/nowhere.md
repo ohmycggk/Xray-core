@@ -47,12 +47,14 @@ When the Portal uses a trusted certificate, drop `allowInsecure` and set `server
 | `password` | Yes | Exactly 32 lowercase hexadecimal characters |
 | `net` | No | `tcp` or `udp`. Omitted means `tcp`. Any other value fails startup |
 | `morph` | No | Key transform. Omitted means `true`. Must match the Portal |
+| `cipher` | No | Nowhere 3.5 Morph cipher: `chacha` (default) or `aes`. Validated even when `morph` is off. Must match the Portal. Rejected on nw2 |
+| `grade` | No | Nowhere 3.5 Morph masking grade: `full` (default) or `core`. Validated even when `morph` is off. Must match the Portal. Rejected on nw2 |
 | `serverName` | No | TLS verification name. If omitted and `address` is a domain, `address` is used. An IP `address` is not copied in |
 | `pin` | No | SHA-256 of the leaf certificate, 64 lowercase hex characters. `none` or omitted disables pinning. When set, the pin overrides certificate-chain and name checks |
 | `allowInsecure` | No | Skip certificate-chain and name checks. Required for a self-signed certificate when `pin` is not set |
 | `userLevel` | No | Policy level used for this outbound's connection timeouts. Default `0` |
 
-Nowhere 3 rejects `up`, `down`, `mux`, `pool`, `dial4`, and `dial6`. ALPN is fixed to `nw3`.
+Nowhere 3 rejects `up`, `down`, `mux`, `pool`, `dial4`, and `dial6`. ALPN is fixed to `nw3`. When `morph` is enabled, `NOW_MORPH_TCP_PRELUDE` (for `net: "tcp"`) or `NOW_MORPH_UDP_PRELUDE` (for `net: "udp"`, default `fade`) is validated for the active carrier at startup.
 
 When the Portal has no `certificates`, each start replaces the in-memory self-signed certificate (ECDSA P-256, DNS `nowhere.local`). A Nowhere 3 Portal prints `nowhere TLS certificate SHA-256 fingerprint:` at log level `info`. Put that value in `pin`. For an existing certificate file:
 
@@ -107,4 +109,4 @@ If `mux` is true, or either `up` or `down` is `udp`, `pool` must be `0` or omitt
 
 `dial4` / `dial6` on a normal outbound fail startup. To bind the source of the dial toward the Portal, set `sendThrough` on this outbound. Those two fields work only on an inbound `next` hop. To bind the source of a later direct connection leaving this host, set `sendThrough` on the freedom outbound.
 
-Nowhere 2 does not use `net` or `egress`. Setting either of them does not select Nowhere 3 — only `alpn: "nw3"` does, and on the nw2 stack both are rejected at startup.
+Nowhere 2 does not use `net`, `cipher`, or `grade`. Setting any of them does not select Nowhere 3 — only omitting `alpn` or setting `alpn: "nw3"` does, and on the nw2 stack all three are rejected at startup.

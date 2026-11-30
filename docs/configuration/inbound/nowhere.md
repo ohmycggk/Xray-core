@@ -1,6 +1,6 @@
 # Nowhere inbound
 
-Protocol name: `nowhere`. This is the Nowhere Portal. It accepts clients and either dispatches decrypted flows into Xray routing, or, in exit mode, hands them to the single registered Egress.
+Protocol name: `nowhere`. This is the Nowhere Portal. It accepts clients and either dispatches decrypted flows into Xray routing, or, in exit mode, hands them to registered Egress exits.
 
 `alpn` selects the protocol stack, on both client and server — there is no separate version field:
 
@@ -63,14 +63,16 @@ With `egress` left off, decrypted TCP and UDP enter Xray routing, and inbound `s
 | `password` | Yes | Exactly 32 lowercase hexadecimal characters |
 | `net` | No | `tcp` or `udp`. Omitted means `tcp`. Any other value fails startup |
 | `morph` | No | Key transform. Omitted means `true` |
+| `cipher` | No | Nowhere 3.5 Morph cipher: `chacha` (default) or `aes`. Validated even when `morph` is off. Rejected on nw2 |
+| `grade` | No | Nowhere 3.5 Morph masking grade: `full` (default) or `core`. Validated even when `morph` is off. Rejected on nw2 |
 | `networks` | No | Must match `net`, or be omitted. `tcp` allows only `["tcp"]`; `udp` allows only `["udp"]` |
 | `certificates` | No | PEM certificate and private key, as a pair. Omitted generates an in-memory self-signed certificate on every start |
-| `egress` | No | `true` turns this Portal into an exit bridge and requires `net: "udp"`. See [Egress](nowhere-egress.md) |
+| `egress` | No | `true` turns this Portal into an exit bridge on its carrier. See [Egress](nowhere-egress.md) |
 | `userLevel` | No | Policy level of routed flows. Default `0`. Unused when `egress` is `true` |
 
-Nowhere 3 rejects `alpn` and `next`. ALPN is fixed to `nw3`, and Nowhere 3 has no Portal chain.
+Nowhere 3 rejects `next`. ALPN is fixed to `nw3` (omit `alpn` or set it to `"nw3"`), and Nowhere 3 has no Portal chain.
 
-When `egress` is `true`, this inbound does not dispatch flows to the local router. It accepts one Egress registration and forwards every authenticated flow there. A second Egress is told the exit is busy and retries on its own; it does not preempt the current owner. After the connection drops, a waiting Egress can take over. `sniffing` on this inbound does not apply to those flows.
+When `egress` is `true`, this inbound does not dispatch flows to the local router. It accepts Egress registrations on its carrier and forwards every authenticated flow to one of them. Registrations form one FIFO: a QUIC registration returns to the tail after each flow and keeps serving, while a TLS registration carries exactly one flow. A Portal whose pending set is full answers BUSY, and the waiting Egress retries on its own; it does not preempt the exits already registered. `sniffing` on this inbound does not apply to those flows. Works on both `net: "tcp"` and `net: "udp"`.
 
 ### Listen address
 
@@ -153,4 +155,4 @@ Without `next`, decrypted flows enter routing and `sniffing` applies. With `next
 }
 ```
 
-Nowhere 2 does not use `net` or `egress`. Setting either of them does not select Nowhere 3 — only `alpn: "nw3"` does, and on the nw2 stack both are rejected at startup.
+Nowhere 2 does not use `net`, `egress`, `cipher`, or `grade`. Setting any of them does not select Nowhere 3 — only omitting `alpn` or setting `alpn: "nw3"` does, and on the nw2 stack all four are rejected at startup.

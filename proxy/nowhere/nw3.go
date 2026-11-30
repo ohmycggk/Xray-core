@@ -102,6 +102,12 @@ func validateNowhereNw2Endpoint(ep *Endpoint) error {
 	if ep.GetNet() != "" {
 		return errors.New("nowhere: net is a Nowhere 3 field; remove it or select the Nowhere 3 stack with alpn \"nw3\"")
 	}
+	if ep.GetCipher() != "" {
+		return errors.New("nowhere: cipher is a Nowhere 3 field; remove it or select the Nowhere 3 stack with alpn \"nw3\"")
+	}
+	if ep.GetGrade() != "" {
+		return errors.New("nowhere: grade is a Nowhere 3 field; remove it or select the Nowhere 3 stack with alpn \"nw3\"")
+	}
 	return nil
 }
 
@@ -125,6 +131,12 @@ func validateNowhereNw2Server(config *ServerConfig) error {
 	}
 	if config.GetEgress() {
 		return errors.New("nowhere: egress is a Nowhere 3 field; remove it or select the Nowhere 3 stack with alpn \"nw3\"")
+	}
+	if config.GetCipher() != "" {
+		return errors.New("nowhere: cipher is a Nowhere 3 field; remove it or select the Nowhere 3 stack with alpn \"nw3\"")
+	}
+	if config.GetGrade() != "" {
+		return errors.New("nowhere: grade is a Nowhere 3 field; remove it or select the Nowhere 3 stack with alpn \"nw3\"")
 	}
 	return nil
 }
@@ -202,11 +214,51 @@ func logNowhereV3PortalFingerprint(ctx context.Context, tlsConfig *tls.Config) {
 	errors.LogInfo(ctx, "nowhere TLS certificate SHA-256 fingerprint: ", nw2wire.LeafCertificateSHA256Hex(leaf.Raw))
 }
 
-// nowhereV3MorphKeys derives the Nowhere 3 Morph keys. The TCP transport is
-// wrapped inside the vendored Vector/Portal, so only QUIC dials and QUIC
-// listeners need this host-side derivation.
-func nowhereV3MorphKeys(password string) morph.Keys {
-	return morph.Derive([]byte(password))
+// nowhereV3MorphCipher resolves the Nowhere 3.5 Morph cipher option. An empty
+// value selects the default ChaCha20-IETF cipher; anything else must be exactly
+// "chacha" or "aes" (case-sensitive).
+func nowhereV3MorphCipher(raw string) (morph.Cipher, error) {
+	if raw == "" {
+		return morph.CipherChaCha, nil
+	}
+	return morph.ParseCipher(raw)
+}
+
+// nowhereV3MorphGrade resolves the Nowhere 3.5 Morph grade option. An empty
+// value selects the full grade; anything else must be exactly "full" or "core".
+func nowhereV3MorphGrade(raw string) (morph.Grade, error) {
+	if raw == "" {
+		return morph.GradeFull, nil
+	}
+	return morph.ParseGrade(raw)
+}
+
+// nowhereV3DeriveMorphKeys derives the Nowhere 3.5 Morph keys with the
+// configured cipher and grade. The TCP carrier derives its own keys inside the
+// vendored stack, so only QUIC dials and listeners call this.
+func nowhereV3DeriveMorphKeys(password string, cipher morph.Cipher, grade morph.Grade, enabled bool) (*morph.Keys, error) {
+	if !enabled {
+		return nil, nil
+	}
+	keys, err := morph.DeriveWithOptions([]byte(password), cipher, grade)
+	if err != nil {
+		return nil, err
+	}
+	return &keys, nil
+}
+
+// nowhereV3MorphDatagramOverhead is the 12-byte unmasked nonce Morph UDP
+// prepends to every QUIC datagram. The vendored core subtracts it from the
+// datagram budget so fragmented payloads stay inside the path MTU.
+const nowhereV3MorphDatagramOverhead = 12
+
+// nowhereV3DatagramOverhead reports the bytes the core must reserve below the
+// QUIC datagram: the Morph nonce when Morph UDP is active, otherwise zero.
+func nowhereV3DatagramOverhead(morphEnabled bool, transport string) int {
+	if morphEnabled && transport == nowhereV3NetUDP {
+		return nowhereV3MorphDatagramOverhead
+	}
+	return 0
 }
 
 // nw3Upstream adapts the Xray dispatcher to the Nowhere 3 Upstream interface
@@ -232,8 +284,12 @@ func (u *nw3Upstream) DialTCP(ctx context.Context, target wire.Target) (stdnet.C
 		Reader: buf.NewReader(remote),
 		Writer: buf.NewWriter(remote),
 	}
+	// The vendored Portal bounds its Upstream dial with a flow-setup context and
+	// cancels it as soon as DialTCP returns. The flow itself outlives that call,
+	// so the dispatch must keep its session values but drop the deadline.
+	dispatchCtx := context.WithoutCancel(ctx)
 	go func() {
-		_ = u.dispatcher.DispatchLink(ctx, dest, link)
+		_ = u.dispatcher.DispatchLink(dispatchCtx, dest, link)
 		_ = remote.Close()
 	}()
 	return local, nil
@@ -251,7 +307,7 @@ func (u *nw3Upstream) DialUDP(ctx context.Context, target wire.Target) (stdnet.C
 		Writer: &packetWriter{pc: pipe, addr: nw3UDPAddr(target)},
 	}
 	go func() {
-		_ = u.dispatcher.DispatchLink(ctx, dest, link)
+		_ = u.dispatcher.DispatchLink(context.WithoutCancel(ctx), dest, link)
 		_ = pipe.Close()
 	}()
 	return pipe.netConn(), nil
@@ -321,20 +377,24 @@ type udpPipe struct {
 	downlink chan []byte
 	closed   chan struct{}
 
-	closeOnce     sync.Once
-	readDeadline  pipeDeadline
-	writeDeadline pipeDeadline
+	closeOnce         sync.Once
+	readDeadline      pipeDeadline
+	writeDeadline     pipeDeadline
+	connReadDeadline  pipeDeadline
+	connWriteDeadline pipeDeadline
 }
 
 var _ stdnet.PacketConn = (*udpPipe)(nil)
 
 func newUDPPipe() *udpPipe {
 	return &udpPipe{
-		uplink:        make(chan []byte, 64),
-		downlink:      make(chan []byte, 64),
-		closed:        make(chan struct{}),
-		readDeadline:  makePipeDeadline(),
-		writeDeadline: makePipeDeadline(),
+		uplink:            make(chan []byte, 64),
+		downlink:          make(chan []byte, 64),
+		closed:            make(chan struct{}),
+		readDeadline:      makePipeDeadline(),
+		writeDeadline:     makePipeDeadline(),
+		connReadDeadline:  makePipeDeadline(),
+		connWriteDeadline: makePipeDeadline(),
 	}
 }
 
@@ -350,6 +410,11 @@ func (p *udpPipe) ReadFrom(buffer []byte) (int, stdnet.Addr, error) {
 }
 
 func (p *udpPipe) WriteTo(payload []byte, _ stdnet.Addr) (int, error) {
+	select {
+	case <-p.closed:
+		return 0, stdnet.ErrClosed
+	default:
+	}
 	packet := make([]byte, len(payload))
 	copy(packet, payload)
 	select {
@@ -363,8 +428,26 @@ func (p *udpPipe) WriteTo(payload []byte, _ stdnet.Addr) (int, error) {
 }
 
 func (p *udpPipe) Close() error {
-	p.closeOnce.Do(func() { close(p.closed) })
+	p.closeOnce.Do(func() {
+		close(p.closed)
+		p.readDeadline.set(time.Time{})
+		p.writeDeadline.set(time.Time{})
+		p.connReadDeadline.set(time.Time{})
+		p.connWriteDeadline.set(time.Time{})
+		drainUDPPipeChan(p.uplink)
+		drainUDPPipeChan(p.downlink)
+	})
 	return nil
+}
+
+func drainUDPPipeChan(ch chan []byte) {
+	for {
+		select {
+		case <-ch:
+		default:
+			return
+		}
+	}
 }
 
 func (p *udpPipe) LocalAddr() stdnet.Addr { return &stdnet.UDPAddr{} }
@@ -404,12 +487,17 @@ func (c *udpPipeConn) Read(buffer []byte) (int, error) {
 		return copy(buffer, payload), nil
 	case <-c.closed:
 		return 0, stdnet.ErrClosed
-	case <-c.readDeadline.wait():
+	case <-c.connReadDeadline.wait():
 		return 0, os.ErrDeadlineExceeded
 	}
 }
 
 func (c *udpPipeConn) Write(payload []byte) (int, error) {
+	select {
+	case <-c.closed:
+		return 0, stdnet.ErrClosed
+	default:
+	}
 	packet := make([]byte, len(payload))
 	copy(packet, payload)
 	select {
@@ -417,59 +505,87 @@ func (c *udpPipeConn) Write(payload []byte) (int, error) {
 		return len(payload), nil
 	case <-c.closed:
 		return 0, stdnet.ErrClosed
-	case <-c.writeDeadline.wait():
+	case <-c.connWriteDeadline.wait():
 		return 0, os.ErrDeadlineExceeded
 	}
+}
+
+func (c *udpPipeConn) SetDeadline(t time.Time) error {
+	c.connReadDeadline.set(t)
+	c.connWriteDeadline.set(t)
+	return nil
+}
+
+func (c *udpPipeConn) SetReadDeadline(t time.Time) error {
+	c.connReadDeadline.set(t)
+	return nil
+}
+
+func (c *udpPipeConn) SetWriteDeadline(t time.Time) error {
+	c.connWriteDeadline.set(t)
+	return nil
 }
 
 func (c *udpPipeConn) RemoteAddr() stdnet.Addr { return &stdnet.UDPAddr{} }
 
 var _ stdnet.Conn = (*udpPipeConn)(nil)
 
-// pipeDeadline is a channel-based deadline: wait returns a channel that closes
-// once the deadline passes or is moved, and a zero time disarms it.
+// pipeDeadline is a channel-based deadline matching Go stdlib net.pipeDeadline:
+// wait returns a channel that closes once the deadline passes, and moving or
+// disarming the deadline never falsely closes an active channel.
 type pipeDeadline struct {
 	mu     sync.Mutex
 	timer  *time.Timer
-	expire chan struct{}
+	cancel chan struct{}
 }
 
 func makePipeDeadline() pipeDeadline {
-	return pipeDeadline{expire: make(chan struct{})}
+	return pipeDeadline{cancel: make(chan struct{})}
+}
+
+func isClosedChan(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
 }
 
 func (d *pipeDeadline) set(t time.Time) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.timer != nil {
-		d.timer.Stop()
-		d.timer = nil
+
+	if d.timer != nil && !d.timer.Stop() {
+		<-d.cancel
 	}
-	// Re-arm so a wait already blocked on the old channel wakes up.
-	close(d.expire)
-	d.expire = make(chan struct{})
+	d.timer = nil
+
+	closed := isClosedChan(d.cancel)
 	if t.IsZero() {
-		return
-	}
-	delay := time.Until(t)
-	if delay <= 0 {
-		close(d.expire)
-		return
-	}
-	current := d.expire
-	d.timer = time.AfterFunc(delay, func() {
-		d.mu.Lock()
-		defer d.mu.Unlock()
-		select {
-		case <-current:
-		default:
-			close(current)
+		if closed {
+			d.cancel = make(chan struct{})
 		}
-	})
+		return
+	}
+
+	if dur := time.Until(t); dur > 0 {
+		if closed {
+			d.cancel = make(chan struct{})
+		}
+		d.timer = time.AfterFunc(dur, func() {
+			close(d.cancel)
+		})
+		return
+	}
+
+	if !closed {
+		close(d.cancel)
+	}
 }
 
 func (d *pipeDeadline) wait() <-chan struct{} {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.expire
+	return d.cancel
 }

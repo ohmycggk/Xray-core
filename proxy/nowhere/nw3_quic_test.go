@@ -40,10 +40,24 @@ func TestNowhereV3QUICForwarding(t *testing.T) {
 	assertV3UDP(t, handler, udpPort)
 }
 
-// TestNowhereV3EgressRegistration covers the exit bridge: a Portal in egress
-// mode forwards authenticated flows to the single registered Egress client, a
-// second Egress is told the exit is busy and keeps retrying without preempting
-// the owner, and after the owner drops the waiting Egress takes over.
+// TestNowhereV3QUICMorphCipherGradeForwarding runs a full Nowhere 3.5 QUIC
+// endpoint pair with Morph AES-128-CTR and Core grade: both TCP streams and UDP
+// datagrams round-trip through the sealed UDP socket.
+func TestNowhereV3QUICMorphCipherGradeForwarding(t *testing.T) {
+	echoPort := startTCPEcho(t)
+	udpPort := startUDPEcho(t)
+	serverPort := freePort(t)
+	startV3PortalWith(t, serverPort, testNw3Key, nowhereV3NetUDP, nil, false, []string{"udp"}, "aes", "core")
+	handler := startV3ClientWith(t, serverPort, testNw3Key, nowhereV3NetUDP, nil, "aes", "core")
+
+	assertV3TCP(t, handler, echoPort)
+	assertV3UDP(t, handler, udpPort)
+}
+
+// TestNowhereV3EgressRegistration covers the Nowhere 3.3+ multi-exit FIFO on
+// QUIC: a Portal in egress mode keeps registered exits in one FIFO, returns a
+// QUIC exit to the tail after each flow so multiple exits share traffic, and
+// continues serving on the remaining exit after the primary drops.
 //
 // Each Egress runs in its own Xray instance whose direct outbound overrides the
 // destination to its own tagged echo, so the reply of a flow names the exit that
@@ -59,14 +73,12 @@ func TestNowhereV3EgressRegistration(t *testing.T) {
 	// Registration has no success signal, so poll the data path.
 	waitForV3Egress(t, handler, "primary")
 
+	// A second QUIC Egress registers at the tail of the same FIFO; subsequent
+	// flows rotate across both exits.
 	secondary := startV3Egress(t, serverPort, secondaryEcho)
-	// Give the challenger more than two reconnect cycles, then prove the owner
-	// still serves every flow and the challenger never routed anything.
-	time.Sleep(2*nowhereEgressReconnectDelay + time.Second)
-	waitForV3Egress(t, handler, "primary")
+	waitForV3Egress(t, handler, "secondary")
 
-	// Dropping the owner releases the exit; the waiting Egress reconnects and
-	// takes over within one cooldown.
+	// Dropping the primary leaves the secondary serving subsequent flows.
 	_ = primary.Close()
 	waitForV3Egress(t, handler, "secondary")
 	_ = secondary.Close()
@@ -106,21 +118,25 @@ func v3EgressFlow(t *testing.T, handler outbound.Handler) string {
 	if err := uplinkWriter.WriteMultiBuffer(buf.MultiBuffer{packet}); err != nil {
 		return ""
 	}
-	got, err := downlinkReader.ReadMultiBufferTimeout(3 * time.Second)
-	if err != nil {
+	defer func() {
 		_ = uplinkWriter.Close()
 		_ = downlinkWriter.Close()
-		return ""
-	}
-	merged := make([]byte, 0, got.Len())
-	for _, part := range got {
-		merged = append(merged, part.Bytes()...)
-	}
-	buf.ReleaseMulti(got)
-	_ = uplinkWriter.Close()
-	_ = downlinkWriter.Close()
-	if !bytes.HasSuffix(merged, payload) {
-		return ""
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	var merged []byte
+	for !bytes.HasSuffix(merged, payload) {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return ""
+		}
+		got, err := downlinkReader.ReadMultiBufferTimeout(remaining)
+		if err != nil {
+			return ""
+		}
+		for _, part := range got {
+			merged = append(merged, part.Bytes()...)
+		}
+		buf.ReleaseMulti(got)
 	}
 	return string(merged[:len(merged)-len(payload)])
 }

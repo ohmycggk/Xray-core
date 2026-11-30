@@ -104,7 +104,13 @@ type Endpoint struct {
 	Dial6 string `protobuf:"bytes,15,opt,name=dial6,proto3" json:"dial6,omitempty"`
 	// Net selects the single Nowhere 3 transport: tcp (TLS over TCP) or udp
 	// (QUIC). Empty means tcp. Nowhere 2 ignores it and uses up/down instead.
-	Net           string `protobuf:"bytes,17,opt,name=net,proto3" json:"net,omitempty"`
+	Net string `protobuf:"bytes,17,opt,name=net,proto3" json:"net,omitempty"`
+	// Cipher selects the Nowhere 3.5 Morph cipher: chacha (default) or aes.
+	// It is validated even when morph is off. Nowhere 2 rejects it.
+	Cipher string `protobuf:"bytes,18,opt,name=cipher,proto3" json:"cipher,omitempty"`
+	// Grade selects the Nowhere 3.5 Morph masking grade: full (default) or core.
+	// It is validated even when morph is off. Nowhere 2 rejects it.
+	Grade         string `protobuf:"bytes,19,opt,name=grade,proto3" json:"grade,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -251,6 +257,20 @@ func (x *Endpoint) GetNet() string {
 	return ""
 }
 
+func (x *Endpoint) GetCipher() string {
+	if x != nil {
+		return x.Cipher
+	}
+	return ""
+}
+
+func (x *Endpoint) GetGrade() string {
+	if x != nil {
+		return x.Grade
+	}
+	return ""
+}
+
 type ServerConfig struct {
 	state    protoimpl.MessageState `protogen:"open.v1"`
 	Password string                 `protobuf:"bytes,1,opt,name=password,proto3" json:"password,omitempty"`
@@ -267,10 +287,18 @@ type ServerConfig struct {
 	// Net selects the single Nowhere 3 transport: tcp (TLS over TCP) or udp
 	// (QUIC). Empty means tcp.
 	Net string `protobuf:"bytes,9,opt,name=net,proto3" json:"net,omitempty"`
-	// Egress turns the Nowhere 3 Portal into an exit bridge: it accepts one
-	// Egress registration over the QUIC transport and forwards every
-	// authenticated flow to that exit instead of the local router.
-	Egress        bool `protobuf:"varint,10,opt,name=egress,proto3" json:"egress,omitempty"`
+	// Egress turns the Nowhere 3 Portal into an exit bridge: it accepts Egress
+	// registrations on its carrier and forwards every authenticated flow to one
+	// of them instead of the local router. Registrations form one FIFO: a QUIC
+	// registration returns to the tail after each flow and keeps serving, while
+	// a TLS registration carries exactly one flow. Works on both transports.
+	Egress bool `protobuf:"varint,10,opt,name=egress,proto3" json:"egress,omitempty"`
+	// Cipher selects the Nowhere 3.5 Morph cipher: chacha (default) or aes.
+	// It is validated even when morph is off.
+	Cipher string `protobuf:"bytes,11,opt,name=cipher,proto3" json:"cipher,omitempty"`
+	// Grade selects the Nowhere 3.5 Morph masking grade: full (default) or core.
+	// It is validated even when morph is off.
+	Grade         string `protobuf:"bytes,12,opt,name=grade,proto3" json:"grade,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -368,9 +396,25 @@ func (x *ServerConfig) GetEgress() bool {
 	return false
 }
 
+func (x *ServerConfig) GetCipher() string {
+	if x != nil {
+		return x.Cipher
+	}
+	return ""
+}
+
+func (x *ServerConfig) GetGrade() string {
+	if x != nil {
+		return x.Grade
+	}
+	return ""
+}
+
 // EgressConfig is the Nowhere 3 Egress client. It never listens: it dials a
-// Nowhere 3 Portal over the QUIC transport, registers as the Portal's single
-// exit, and serves the flows the Portal opens through the local router.
+// Nowhere 3 Portal over QUIC or TLS, registers as one of that Portal's exits,
+// and serves the flows the Portal opens through the local router. The QUIC side
+// keeps one registration and serves every flow on it; the TLS side keeps a
+// standby pool, because each of those registrations carries exactly one flow.
 type EgressConfig struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Address       string                 `protobuf:"bytes,1,opt,name=address,proto3" json:"address,omitempty"`
@@ -380,6 +424,16 @@ type EgressConfig struct {
 	Pin           string                 `protobuf:"bytes,5,opt,name=pin,proto3" json:"pin,omitempty"`
 	AllowInsecure bool                   `protobuf:"varint,6,opt,name=allow_insecure,json=allowInsecure,proto3" json:"allow_insecure,omitempty"`
 	Morph         *bool                  `protobuf:"varint,7,opt,name=morph,proto3,oneof" json:"morph,omitempty"`
+	// Net selects the carrier used towards the Portal: udp (QUIC, the default)
+	// or tcp (TLS). It must match a carrier the Portal has enabled. An omitted
+	// value is QUIC, so existing configurations keep dialing over UDP.
+	Net string `protobuf:"bytes,8,opt,name=net,proto3" json:"net,omitempty"`
+	// Cipher selects the Nowhere 3.5 Morph cipher: chacha (default) or aes.
+	// It is validated even when morph is off.
+	Cipher string `protobuf:"bytes,9,opt,name=cipher,proto3" json:"cipher,omitempty"`
+	// Grade selects the Nowhere 3.5 Morph masking grade: full (default) or core.
+	// It is validated even when morph is off.
+	Grade         string `protobuf:"bytes,10,opt,name=grade,proto3" json:"grade,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -463,6 +517,27 @@ func (x *EgressConfig) GetMorph() bool {
 	return false
 }
 
+func (x *EgressConfig) GetNet() string {
+	if x != nil {
+		return x.Net
+	}
+	return ""
+}
+
+func (x *EgressConfig) GetCipher() string {
+	if x != nil {
+		return x.Cipher
+	}
+	return ""
+}
+
+func (x *EgressConfig) GetGrade() string {
+	if x != nil {
+		return x.Grade
+	}
+	return ""
+}
+
 type ClientConfig struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Endpoint      *Endpoint              `protobuf:"bytes,1,opt,name=endpoint,proto3" json:"endpoint,omitempty"`
@@ -522,7 +597,7 @@ const file_proxy_nowhere_config_proto_rawDesc = "" +
 	"\x1aproxy/nowhere/config.proto\x12\x12xray.proxy.nowhere\"A\n" +
 	"\vCertificate\x12 \n" +
 	"\vcertificate\x18\x01 \x01(\fR\vcertificate\x12\x10\n" +
-	"\x03key\x18\x02 \x01(\fR\x03key\"\x9d\x03\n" +
+	"\x03key\x18\x02 \x01(\fR\x03key\"\xcb\x03\n" +
 	"\bEndpoint\x12\x18\n" +
 	"\aaddress\x18\x01 \x01(\tR\aaddress\x12\x12\n" +
 	"\x04port\x18\x02 \x01(\rR\x04port\x12\x1a\n" +
@@ -541,8 +616,10 @@ const file_proxy_nowhere_config_proto_rawDesc = "" +
 	"\x0fmix_fallback_ns\x18\r \x01(\x03R\rmixFallbackNs\x12\x14\n" +
 	"\x05dial4\x18\x0e \x01(\tR\x05dial4\x12\x14\n" +
 	"\x05dial6\x18\x0f \x01(\tR\x05dial6\x12\x10\n" +
-	"\x03net\x18\x11 \x01(\tR\x03netB\b\n" +
-	"\x06_morphJ\x04\b\x10\x10\x11\"\xc5\x02\n" +
+	"\x03net\x18\x11 \x01(\tR\x03net\x12\x16\n" +
+	"\x06cipher\x18\x12 \x01(\tR\x06cipher\x12\x14\n" +
+	"\x05grade\x18\x13 \x01(\tR\x05gradeB\b\n" +
+	"\x06_morphJ\x04\b\x10\x10\x11\"\xf3\x02\n" +
 	"\fServerConfig\x12\x1a\n" +
 	"\bpassword\x18\x01 \x01(\tR\bpassword\x12\x1a\n" +
 	"\bnetworks\x18\x02 \x03(\tR\bnetworks\x12\x19\n" +
@@ -554,8 +631,10 @@ const file_proxy_nowhere_config_proto_rawDesc = "" +
 	"user_level\x18\a \x01(\rR\tuserLevel\x12\x10\n" +
 	"\x03net\x18\t \x01(\tR\x03net\x12\x16\n" +
 	"\x06egress\x18\n" +
-	" \x01(\bR\x06egressB\b\n" +
-	"\x06_morphJ\x04\b\b\x10\t\"\xd7\x01\n" +
+	" \x01(\bR\x06egress\x12\x16\n" +
+	"\x06cipher\x18\v \x01(\tR\x06cipher\x12\x14\n" +
+	"\x05grade\x18\f \x01(\tR\x05gradeB\b\n" +
+	"\x06_morphJ\x04\b\b\x10\t\"\x97\x02\n" +
 	"\fEgressConfig\x12\x18\n" +
 	"\aaddress\x18\x01 \x01(\tR\aaddress\x12\x12\n" +
 	"\x04port\x18\x02 \x01(\rR\x04port\x12\x1a\n" +
@@ -564,7 +643,11 @@ const file_proxy_nowhere_config_proto_rawDesc = "" +
 	"serverName\x12\x10\n" +
 	"\x03pin\x18\x05 \x01(\tR\x03pin\x12%\n" +
 	"\x0eallow_insecure\x18\x06 \x01(\bR\rallowInsecure\x12\x19\n" +
-	"\x05morph\x18\a \x01(\bH\x00R\x05morph\x88\x01\x01B\b\n" +
+	"\x05morph\x18\a \x01(\bH\x00R\x05morph\x88\x01\x01\x12\x10\n" +
+	"\x03net\x18\b \x01(\tR\x03net\x12\x16\n" +
+	"\x06cipher\x18\t \x01(\tR\x06cipher\x12\x14\n" +
+	"\x05grade\x18\n" +
+	" \x01(\tR\x05gradeB\b\n" +
 	"\x06_morph\"g\n" +
 	"\fClientConfig\x128\n" +
 	"\bendpoint\x18\x01 \x01(\v2\x1c.xray.proxy.nowhere.EndpointR\bendpoint\x12\x1d\n" +

@@ -44,6 +44,12 @@ message Endpoint {
   string net = 17;
   // Reserved for the removed version selector; the stack now comes from alpn.
   reserved 16;
+  // Cipher selects the Nowhere 3.5 Morph cipher: chacha (default) or aes.
+  // It is validated even when morph is off. Nowhere 2 rejects it.
+  string cipher = 18;
+  // Grade selects the Nowhere 3.5 Morph masking grade: full (default) or core.
+  // It is validated even when morph is off. Nowhere 2 rejects it.
+  string grade = 19;
 }
 
 message ServerConfig {
@@ -63,15 +69,25 @@ message ServerConfig {
   string net = 9;
   // Reserved for the removed version selector; the stack now comes from alpn.
   reserved 8;
-  // Egress turns the Nowhere 3 Portal into an exit bridge: it accepts one
-  // Egress registration over the QUIC transport and forwards every
-  // authenticated flow to that exit instead of the local router.
+  // Egress turns the Nowhere 3 Portal into an exit bridge: it accepts Egress
+  // registrations on its carrier and forwards every authenticated flow to one
+  // of them instead of the local router. Registrations form one FIFO: a QUIC
+  // registration returns to the tail after each flow and keeps serving, while
+  // a TLS registration carries exactly one flow. Works on both transports.
   bool egress = 10;
+  // Cipher selects the Nowhere 3.5 Morph cipher: chacha (default) or aes.
+  // It is validated even when morph is off.
+  string cipher = 11;
+  // Grade selects the Nowhere 3.5 Morph masking grade: full (default) or core.
+  // It is validated even when morph is off.
+  string grade = 12;
 }
 
 // EgressConfig is the Nowhere 3 Egress client. It never listens: it dials a
-// Nowhere 3 Portal over the QUIC transport, registers as the Portal's single
-// exit, and serves the flows the Portal opens through the local router.
+// Nowhere 3 Portal over QUIC or TLS, registers as one of that Portal's exits,
+// and serves the flows the Portal opens through the local router. The QUIC side
+// keeps one registration and serves every flow on it; the TLS side keeps a
+// standby pool, because each of those registrations carries exactly one flow.
 message EgressConfig {
   string address = 1;
   uint32 port = 2;
@@ -80,6 +96,16 @@ message EgressConfig {
   string pin = 5;
   bool allow_insecure = 6;
   optional bool morph = 7;
+  // Net selects the carrier used towards the Portal: udp (QUIC, the default)
+  // or tcp (TLS). It must match a carrier the Portal has enabled. An omitted
+  // value is QUIC, so existing configurations keep dialing over UDP.
+  string net = 8;
+  // Cipher selects the Nowhere 3.5 Morph cipher: chacha (default) or aes.
+  // It is validated even when morph is off.
+  string cipher = 9;
+  // Grade selects the Nowhere 3.5 Morph masking grade: full (default) or core.
+  // It is validated even when morph is off.
+  string grade = 10;
 }
 
 message ClientConfig {

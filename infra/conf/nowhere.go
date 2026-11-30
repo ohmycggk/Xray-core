@@ -36,6 +36,12 @@ type NowhereEndpointConfig struct {
 	// (QUIC). Empty means tcp. It is a Nowhere 3 field: the nw2 stack selects
 	// its transports via up/down instead and rejects net.
 	Net string `json:"net"`
+	// Cipher selects the Nowhere 3.5 Morph cipher: chacha (default) or aes.
+	// Validated even when morph is off; Nowhere 2 rejects it.
+	Cipher string `json:"cipher"`
+	// Grade selects the Nowhere 3.5 Morph masking grade: full (default) or core.
+	// Validated even when morph is off; Nowhere 2 rejects it.
+	Grade string `json:"grade"`
 }
 
 func (c *NowhereEndpointConfig) Build() (*nowhere.Endpoint, error) {
@@ -79,6 +85,8 @@ func (c *NowhereEndpointConfig) Build() (*nowhere.Endpoint, error) {
 		Dial4:         c.Dial4,
 		Dial6:         c.Dial6,
 		Net:           c.Net,
+		Cipher:        c.Cipher,
+		Grade:         c.Grade,
 	}
 	return endpoint, nil
 }
@@ -100,11 +108,16 @@ type NowhereServerConfig struct {
 	// (QUIC). Empty means tcp. It is a Nowhere 3 field: the nw2 stack selects
 	// its transports via networks instead and rejects net.
 	Net string `json:"net"`
-	// Egress turns the Nowhere 3 Portal into an exit bridge: it accepts one
-	// Egress registration over the QUIC transport and forwards every
-	// authenticated flow to that exit instead of the local router. Requires
-	// net udp.
+	// Egress turns the Nowhere 3 Portal into an exit bridge: it accepts Egress
+	// registrations on its carrier (tcp or udp) and forwards every authenticated
+	// flow to one of them instead of the local router.
 	Egress bool `json:"egress"`
+	// Cipher selects the Nowhere 3.5 Morph cipher: chacha (default) or aes.
+	// Validated even when morph is off; Nowhere 2 rejects it.
+	Cipher string `json:"cipher"`
+	// Grade selects the Nowhere 3.5 Morph masking grade: full (default) or core.
+	// Validated even when morph is off; Nowhere 2 rejects it.
+	Grade string `json:"grade"`
 }
 
 func (c *NowhereServerConfig) Build() (proto.Message, error) {
@@ -127,6 +140,8 @@ func (c *NowhereServerConfig) Build() (proto.Message, error) {
 		UserLevel: c.UserLevel,
 		Net:       c.Net,
 		Egress:    c.Egress,
+		Cipher:    c.Cipher,
+		Grade:     c.Grade,
 	}
 	for _, cert := range c.Certificates {
 		built, err := cert.Build()
@@ -155,8 +170,8 @@ func (c *NowhereServerConfig) Build() (proto.Message, error) {
 }
 
 // NowhereEgressConfig is the Nowhere 3 Egress client. It never listens: it dials
-// a Nowhere 3 Portal over the QUIC transport, registers as the Portal's single
-// exit, and serves the flows the Portal opens through the local router.
+// a Nowhere 3 Portal over QUIC or TLS, registers as one of the Portal's exits,
+// and serves the flows the Portal opens through the local router.
 type NowhereEgressConfig struct {
 	Address       *Address `json:"address"`
 	Port          uint16   `json:"port"`
@@ -164,9 +179,18 @@ type NowhereEgressConfig struct {
 	ServerName    string   `json:"serverName"`
 	Pin           string   `json:"pin"`
 	AllowInsecure bool     `json:"allowInsecure"`
-	// Morph seals the QUIC packet socket below QUIC. Unset means on, which is
-	// the Nowhere 3 default.
+	// Net selects the carrier towards the Portal: udp (QUIC, the default) or
+	// tcp (TLS).
+	Net string `json:"net"`
+	// Morph seals the socket below the carrier (QUIC or TLS). Unset means on,
+	// which is the Nowhere 3 default.
 	Morph *bool `json:"morph"`
+	// Cipher selects the Nowhere 3.5 Morph cipher: chacha (default) or aes.
+	// Validated even when morph is off.
+	Cipher string `json:"cipher"`
+	// Grade selects the Nowhere 3.5 Morph masking grade: full (default) or core.
+	// Validated even when morph is off.
+	Grade string `json:"grade"`
 }
 
 func (c *NowhereEgressConfig) Build() (proto.Message, error) {
@@ -183,7 +207,10 @@ func (c *NowhereEgressConfig) Build() (proto.Message, error) {
 		ServerName:    c.ServerName,
 		Pin:           c.Pin,
 		AllowInsecure: c.AllowInsecure,
+		Net:           c.Net,
 		Morph:         c.Morph,
+		Cipher:        c.Cipher,
+		Grade:         c.Grade,
 	}, nil
 }
 

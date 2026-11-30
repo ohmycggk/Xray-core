@@ -16,6 +16,7 @@ import (
 	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/proxy/nowhere/core/morph"
 	"github.com/xtls/xray-core/proxy/nowhere/core/qio"
+	nwruntime "github.com/xtls/xray-core/proxy/nowhere/core/runtime"
 	"github.com/xtls/xray-core/proxy/nowhere/core/vector"
 	"github.com/xtls/xray-core/proxy/nowhere/core/wire"
 	"github.com/xtls/xray-core/transport"
@@ -50,11 +51,33 @@ func NewClientV3(ctx context.Context, config *ClientConfig) (*ClientV3, error) {
 	if err := validateNowhereV3Endpoint(ep); err != nil {
 		return nil, err
 	}
-	if _, err := nowhereV3Net(ep.GetNet()); err != nil {
+	netName, err := nowhereV3Net(ep.GetNet())
+	if err != nil {
 		return nil, err
+	}
+	// Cipher and grade are Nowhere 3.5 Morph fields. They are validated at
+	// construction even when morph is off, so a typo cannot hide until the
+	// first dial.
+	if _, err := nowhereV3MorphCipher(ep.GetCipher()); err != nil {
+		return nil, errors.New("nowhere: cipher").Base(err)
+	}
+	if _, err := nowhereV3MorphGrade(ep.GetGrade()); err != nil {
+		return nil, errors.New("nowhere: grade").Base(err)
 	}
 	if err := wire.ValidateServiceKey(ep.GetPassword()); err != nil {
 		return nil, errors.New("nowhere: password").Base(err)
+	}
+	if _, err := buildNowhereV3ClientTLS(ep); err != nil {
+		return nil, err
+	}
+	morphOn := resolveNowhereMorph(ep.Morph, StackNw3)
+	if _, err := nwruntime.Load(ep.GetPassword(), morphOn && netName == nowhereV3NetUDP); err != nil {
+		return nil, errors.New("nowhere: runtime").Base(err)
+	}
+	if morphOn && netName == nowhereV3NetTCP {
+		if err := morph.ValidateTCPPreludeEnv(); err != nil {
+			return nil, errors.New("nowhere: runtime").Base(err)
+		}
 	}
 	stream, err := validateRawStream(ctx)
 	if err != nil {
@@ -94,18 +117,28 @@ func (c *ClientV3) ensure(dialer internet.Dialer) (*vector.Client, error) {
 	if err != nil {
 		return nil, err
 	}
+	morphCipher, err := nowhereV3MorphCipher(ep.GetCipher())
+	if err != nil {
+		return nil, errors.New("nowhere: cipher").Base(err)
+	}
+	morphGrade, err := nowhereV3MorphGrade(ep.GetGrade())
+	if err != nil {
+		return nil, errors.New("nowhere: grade").Base(err)
+	}
 	morphOn := resolveNowhereMorph(ep.Morph, StackNw3)
-	var morphKeys *morph.Keys
-	if morphOn {
-		keys := nowhereV3MorphKeys(ep.GetPassword())
-		morphKeys = &keys
+	morphKeys, err := nowhereV3DeriveMorphKeys(ep.GetPassword(), morphCipher, morphGrade, morphOn && net == nowhereV3NetUDP)
+	if err != nil {
+		return nil, errors.New("nowhere: morph keys").Base(err)
 	}
 	addr := ep.hostport()
 	cfg := vector.Config{
-		SharedKey:  ep.GetPassword(),
-		Morph:      morphOn,
-		PortalAddr: addr,
-		TLS:        tlsConfig,
+		SharedKey:        ep.GetPassword(),
+		Morph:            morphOn,
+		MorphCipher:      morphCipher,
+		MorphGrade:       morphGrade,
+		PortalAddr:       addr,
+		TLS:              tlsConfig,
+		DatagramOverhead: nowhereV3DatagramOverhead(morphOn, net),
 	}
 	carrierDialer := xrayDialer{dialer: dialer, sockopt: c.sockopt}
 	if net == nowhereV3NetTCP {

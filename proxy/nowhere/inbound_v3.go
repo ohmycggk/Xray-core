@@ -3,6 +3,7 @@ package nowhere
 import (
 	"context"
 	"crypto/tls"
+	goerrors "errors"
 	stdnet "net"
 	"sync"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/proxy/nowhere/core/morph"
 	"github.com/xtls/xray-core/proxy/nowhere/core/portal"
+	"github.com/xtls/xray-core/proxy/nowhere/core/qio"
 	"github.com/xtls/xray-core/proxy/nowhere/core/wire"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
@@ -28,14 +30,16 @@ import (
 // Xray's listener through Process; the QUIC transport listens on the same
 // address because Nowhere datagrams cannot be demuxed per source.
 type ServerV3 struct {
-	config    *ServerConfig
-	ctx       context.Context
-	portal    *portal.Server
-	tlsConfig *tls.Config
-	net       string
-	morph     bool
-	sharedKey string
-	userLevel uint32
+	config      *ServerConfig
+	ctx         context.Context
+	portal      *portal.Server
+	tlsConfig   *tls.Config
+	net         string
+	morph       bool
+	morphCipher morph.Cipher
+	morphGrade  morph.Grade
+	sharedKey   string
+	userLevel   uint32
 
 	listenAddr xnet.Address
 	listenPort xnet.Port
@@ -47,8 +51,11 @@ type ServerV3 struct {
 	closeOnce sync.Once
 	closeErr  error
 
-	started    bool
-	packetConn stdnet.PacketConn
+	started      bool
+	serveCancel  context.CancelFunc
+	serveDone    chan struct{}
+	quicListener qio.Listener
+	packetConn   stdnet.PacketConn
 }
 
 // NewServerV3 builds the Nowhere 3 Portal inbound. The nw2 inbound keeps its
@@ -70,11 +77,9 @@ func NewServerV3(ctx context.Context, config *ServerConfig) (*ServerV3, error) {
 	if err := validateNowhereV3Networks(config.GetNetworks(), net); err != nil {
 		return nil, err
 	}
-	// The Egress registration handshake only exists on the QUIC transport, so an
-	// exit bridge cannot be served over the TCP transport.
-	if config.GetEgress() && net != nowhereV3NetUDP {
-		return nil, errors.New("nowhere: egress mode requires net udp")
-	}
+	// Since Nowhere 3.3 an exit bridge accepts Egress registrations on both
+	// carriers: QUIC registrations stay in a FIFO and serve many flows, TLS
+	// registrations carry exactly one flow.
 	if err := wire.ValidateServiceKey(config.GetPassword()); err != nil {
 		return nil, errors.New("nowhere: portal key").Base(err)
 	}
@@ -87,6 +92,16 @@ func NewServerV3(ctx context.Context, config *ServerConfig) (*ServerV3, error) {
 		return nil, err
 	}
 	tlsConfig := buildNowhereV3ServerTLS(certs)
+	// Cipher and grade are Nowhere 3.5 Morph fields. They are validated even
+	// when morph is off, so a typo cannot hide until Morph is enabled.
+	morphCipher, err := nowhereV3MorphCipher(config.GetCipher())
+	if err != nil {
+		return nil, errors.New("nowhere: cipher").Base(err)
+	}
+	morphGrade, err := nowhereV3MorphGrade(config.GetGrade())
+	if err != nil {
+		return nil, errors.New("nowhere: grade").Base(err)
+	}
 	morphOn := resolveNowhereMorph(config.Morph, StackNw3)
 	var upstream portal.Upstream
 	if !config.GetEgress() {
@@ -107,27 +122,32 @@ func NewServerV3(ctx context.Context, config *ServerConfig) (*ServerV3, error) {
 		upstream = &nw3Upstream{dispatcher: dispatcher, tag: tag, level: config.GetUserLevel(), sniff: sniff}
 	}
 	portalServer, err := portal.New(portal.Config{
-		SharedKey: config.GetPassword(),
-		Morph:     morphOn,
-		TLS:       tlsConfig,
-		Upstream:  upstream,
-		Egress:    config.GetEgress(),
+		SharedKey:        config.GetPassword(),
+		Morph:            morphOn,
+		MorphCipher:      morphCipher,
+		MorphGrade:       morphGrade,
+		TLS:              tlsConfig,
+		Upstream:         upstream,
+		Egress:           config.GetEgress(),
+		DatagramOverhead: nowhereV3DatagramOverhead(morphOn, net),
 	})
 	if err != nil {
 		return nil, err
 	}
 
 	s := &ServerV3{
-		config:    config,
-		ctx:       ctx,
-		portal:    portalServer,
-		tlsConfig: tlsConfig,
-		net:       net,
-		morph:     morphOn,
-		sharedKey: config.GetPassword(),
-		userLevel: config.GetUserLevel(),
-		tcpConns:  make(chan stdnet.Conn, 64),
-		closing:   make(chan struct{}),
+		config:      config,
+		ctx:         ctx,
+		portal:      portalServer,
+		tlsConfig:   tlsConfig,
+		net:         net,
+		morph:       morphOn,
+		morphCipher: morphCipher,
+		morphGrade:  morphGrade,
+		sharedKey:   config.GetPassword(),
+		userLevel:   config.GetUserLevel(),
+		tcpConns:    make(chan stdnet.Conn, 64),
+		closing:     make(chan struct{}),
 	}
 	if inbound := session.InboundFromContext(ctx); inbound != nil {
 		if inbound.Source.Address != nil {
@@ -191,32 +211,46 @@ func (s *ServerV3) Start() error {
 	}
 	s.started = true
 	logNowhereV3PortalFingerprint(core.ToBackgroundDetachedContext(s.ctx), s.tlsConfig)
+	serveCtx, serveCancel := context.WithCancel(s.ctx)
+	s.serveCancel = serveCancel
+	s.serveDone = make(chan struct{})
 	if s.net == nowhereV3NetTCP {
 		go func() {
-			_ = s.portal.Serve(s.ctx, &pushedListener{addr: s.tcpListenAddr(), conns: s.tcpConns, closed: s.closing})
+			defer close(s.serveDone)
+			_ = s.portal.Serve(serveCtx, &pushedListener{addr: s.tcpListenAddr(), conns: s.tcpConns, closed: s.closing})
 		}()
 		return nil
 	}
 	if s.listenPort == 0 {
+		serveCancel()
+		close(s.serveDone)
 		return errors.New("nowhere: quic transport requires an inbound listen port")
 	}
 	packetConn, err := udpCarrierSocket(core.ToBackgroundDetachedContext(s.ctx), udpListenAddr(s.listenAddr, s.listenPort), s.sockopt)
 	if err != nil {
+		serveCancel()
+		close(s.serveDone)
 		return errors.New("nowhere: failed to listen QUIC").Base(err)
 	}
-	var keys *morph.Keys
-	if s.morph {
-		derived := nowhereV3MorphKeys(s.sharedKey)
-		keys = &derived
-	}
-	quicListener, err := listenNowhereV3QUIC(core.ToBackgroundDetachedContext(s.ctx), packetConn, s.tlsConfig, keys)
+	keys, err := nowhereV3DeriveMorphKeys(s.sharedKey, s.morphCipher, s.morphGrade, s.morph)
 	if err != nil {
 		_ = packetConn.Close()
+		serveCancel()
+		close(s.serveDone)
+		return errors.New("nowhere: morph keys").Base(err)
+	}
+	quicListener, err := listenNowhereV3QUIC(serveCtx, packetConn, s.tlsConfig, keys)
+	if err != nil {
+		_ = packetConn.Close()
+		serveCancel()
+		close(s.serveDone)
 		return errors.New("nowhere: failed to listen QUIC").Base(err)
 	}
+	s.quicListener = quicListener
 	s.packetConn = packetConn
 	go func() {
-		_ = s.portal.ServeQUIC(s.ctx, quicListener)
+		defer close(s.serveDone)
+		_ = s.portal.ServeQUIC(serveCtx, quicListener)
 	}()
 	return nil
 }
@@ -224,9 +258,22 @@ func (s *ServerV3) Start() error {
 func (s *ServerV3) Close() error {
 	s.closeOnce.Do(func() {
 		close(s.closing)
+		if s.serveCancel != nil {
+			s.serveCancel()
+		}
 		var errs []error
+		if s.quicListener != nil {
+			if err := s.quicListener.Close(); err != nil && !goerrors.Is(err, stdnet.ErrClosed) {
+				errs = append(errs, err)
+			}
+		}
+		if s.serveDone != nil {
+			<-s.serveDone
+		}
 		if s.packetConn != nil {
-			errs = append(errs, s.packetConn.Close())
+			if err := s.packetConn.Close(); err != nil && !goerrors.Is(err, stdnet.ErrClosed) {
+				errs = append(errs, err)
+			}
 		}
 		s.closeErr = errors.Combine(errs...)
 	})

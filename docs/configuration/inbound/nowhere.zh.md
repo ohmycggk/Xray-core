@@ -1,6 +1,6 @@
 # Nowhere 入站
 
-协议名 `nowhere`。这是 Nowhere Portal：接受客户端，把解密后的 flow 送进 Xray 路由，或在出口模式下交给唯一已注册的 Egress。
+协议名 `nowhere`。这是 Nowhere Portal：接受客户端，把解密后的 flow 送进 Xray 路由，或在出口模式下交给已注册的 Egress 出口。
 
 `alpn` 选择协议栈，客户端与服务端规则一致——没有单独的 version 字段：
 
@@ -63,14 +63,16 @@ QUIC。防火墙必须放通该端口的 UDP。`networks` 可以省略；如果�
 | `password` | 是 | 恰好 32 个小写十六进制字符 |
 | `net` | 否 | `tcp` 或 `udp`。省略为 `tcp`。其它值会启动失败 |
 | `morph` | 否 | 密钥变换。省略为 `true` |
+| `cipher` | 否 | Nowhere 3.5 Morph 加密算法：`chacha`（默认）或 `aes`。即使 `morph` 关闭也会校验。nw2 会拒绝 |
+| `grade` | 否 | Nowhere 3.5 Morph 掩码等级：`full`（默认）或 `core`。即使 `morph` 关闭也会校验。nw2 会拒绝 |
 | `networks` | 否 | 必须与 `net` 一致，或省略。`tcp` 只允许 `["tcp"]`；`udp` 只允许 `["udp"]` |
 | `certificates` | 否 | PEM 证书与私钥，成对提供。省略时每次启动生成内存自签证书 |
-| `egress` | 否 | `true` 把该 Portal 变成出口桥，并要求 `net: "udp"`。见 [Egress](nowhere-egress.zh.md) |
+| `egress` | 否 | `true` 把该 Portal 变成出口桥，传输与 `net` 一致。见 [Egress](nowhere-egress.zh.md) |
 | `userLevel` | 否 | 进入路由的 flow 的 policy 等级，默认 `0`。`egress` 为 `true` 时不使用 |
 
-Nowhere 3 会拒绝 `alpn` 和 `next`。ALPN 固定为 `nw3`，且 Nowhere 3 没有 Portal 链。
+Nowhere 3 会拒绝 `next`。ALPN 固定为 `nw3`（省略 `alpn` 或设为 `"nw3"`），且 Nowhere 3 没有 Portal 链。
 
-`egress` 为 `true` 时，该入站不再把 flow 送给本地路由，而是接受一个 Egress 注册，把每个通过认证的 flow 转发过去。第二个 Egress 会被告知出口忙并自行重试，不会抢占当前归属者。连接断开后，等待中的 Egress 可以接管。该入站上的 `sniffing` 对这些 flow 不生效。
+`egress` 为 `true` 时，该入站不再把 flow 送给本地路由，而是在自己的传输上接受 Egress 注册，把每个通过认证的 flow 转发给其中一个出口。注册组成一个 FIFO：QUIC 注册在每个 flow 结束后回到队尾并继续服务，TLS 注册只承载一个 flow。待处理集合满时返回 BUSY，等待中的 Egress 自行重试，不会抢占已经注册的出口。该入站上的 `sniffing` 对这些 flow 不生效。`net: "tcp"` 与 `net: "udp"` 都可用。
 
 ### 监听地址
 
@@ -153,4 +155,4 @@ openssl x509 -in server.crt -outform DER | sha256sum
 }
 ```
 
-Nowhere 2 不使用 `net` 和 `egress`。填写它们不会选择 Nowhere 3——只有 `alpn: "nw3"` 会；在 nw2 栈上这两个字段会直接启动失败。
+Nowhere 2 不使用 `net`、`egress`、`cipher` 与 `grade`。填写它们不会选择 Nowhere 3——只有省略 `alpn` 或设置 `alpn: "nw3"` 会；在 nw2 栈上这四个字段会直接启动失败。

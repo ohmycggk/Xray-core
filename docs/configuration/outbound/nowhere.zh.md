@@ -47,12 +47,14 @@ Portal 使用受信任证书时，去掉 `allowInsecure`，并设置与证书一
 | `password` | 是 | 恰好 32 个小写十六进制字符 |
 | `net` | 否 | `tcp` 或 `udp`。省略为 `tcp`。其它值会启动失败 |
 | `morph` | 否 | 密钥变换。省略为 `true`。必须与 Portal 一致 |
+| `cipher` | 否 | Nowhere 3.5 Morph 加密算法：`chacha`（默认）或 `aes`。即使 `morph` 关闭也会校验。必须与 Portal 一致。nw2 会拒绝 |
+| `grade` | 否 | Nowhere 3.5 Morph 掩码等级：`full`（默认）或 `core`。即使 `morph` 关闭也会校验。必须与 Portal 一致。nw2 会拒绝 |
 | `serverName` | 否 | TLS 校验名。省略且 `address` 为域名时，用 `address`。`address` 为 IP 时不会自动填入 |
 | `pin` | 否 | 叶子证书 SHA-256，64 位小写十六进制。`none` 或省略表示不固定。设置后优先于证书链和域名校验 |
 | `allowInsecure` | 否 | 跳过证书链与域名校验。自签且未使用 `pin` 时需要 `true` |
 | `userLevel` | 否 | 该出站连接超时使用的 policy 等级，默认 `0` |
 
-Nowhere 3 会拒绝 `up`、`down`、`mux`、`pool`、`dial4`、`dial6`。ALPN 固定为 `nw3`。
+Nowhere 3 会拒绝 `up`、`down`、`mux`、`pool`、`dial4`、`dial6`。ALPN 固定为 `nw3`。开启 `morph` 时，启动阶段会按当前传输校验 `NOW_MORPH_TCP_PRELUDE`（`net: "tcp"`）或 `NOW_MORPH_UDP_PRELUDE`（`net: "udp"`，默认 `fade`）。
 
 Portal 未配置 `certificates` 时，每次启动更换内存自签证书（ECDSA P-256，DNS `nowhere.local`）。Nowhere 3 的 Portal 在日志级别 `info` 下打印 `nowhere TLS certificate SHA-256 fingerprint:`，把该值写入 `pin`。已有证书文件时：
 
@@ -107,4 +109,4 @@ openssl x509 -in server.crt -outform DER | sha256sum
 
 普通出站上的 `dial4` / `dial6` 会启动失败。绑定通往 Portal 的拨号源地址，使用本出站的 `sendThrough`。这两个字段只在入站 `next` 上生效。绑定从本机再向外直连的源地址时，使用 freedom 出站的 `sendThrough`。
 
-Nowhere 2 不使用 `net` 和 `egress`。填写它们不会选择 Nowhere 3——只有 `alpn: "nw3"` 会；在 nw2 栈上这两个字段会直接启动失败。
+Nowhere 2 不使用 `net`、`cipher` 与 `grade`。填写它们不会选择 Nowhere 3——只有省略 `alpn` 或设置 `alpn: "nw3"` 会；在 nw2 栈上这三个字段会直接启动失败。

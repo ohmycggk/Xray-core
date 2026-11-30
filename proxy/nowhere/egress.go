@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	goerrors "errors"
+	stdnet "net"
 	"sync"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/xtls/xray-core/proxy/nowhere/core/egress"
 	"github.com/xtls/xray-core/proxy/nowhere/core/morph"
 	"github.com/xtls/xray-core/proxy/nowhere/core/qio"
+	nwruntime "github.com/xtls/xray-core/proxy/nowhere/core/runtime"
 	"github.com/xtls/xray-core/proxy/nowhere/core/wire"
 	"github.com/xtls/xray-core/transport/internet/stat"
 )
@@ -25,15 +27,25 @@ import (
 const nowhereEgressReconnectDelay = 3 * time.Second
 
 // EgressServer is the Nowhere 3 Egress client. It never listens: it dials the
-// Portal over QUIC, registers as the Portal's single exit, and serves the flows
-// the Portal opens through the Xray dispatcher. A second Egress is rejected by
-// the Portal (ErrBusy) and keeps retrying without preempting the current owner.
+// Portal over QUIC or TLS, registers as one of that Portal's exits, and serves
+// the flows the Portal opens through the Xray dispatcher. A QUIC registration
+// stays claimable and carries many flows; a TLS registration carries exactly
+// one flow, so the TLS side keeps a standby pool in step with demand. A Portal
+// whose pending set is full answers BUSY, and this inbound keeps retrying
+// without preempting the exits already registered.
 type EgressServer struct {
 	config *EgressConfig
 	ctx    context.Context
 
-	dialQUIC func(ctx context.Context) (qio.Conn, error)
-	upstream *nw3Upstream
+	dialQUIC         func(ctx context.Context) (qio.Conn, error)
+	dialTCP          func(ctx context.Context, addr string) (stdnet.Conn, error)
+	upstream         *nw3Upstream
+	morph            bool
+	morphCipher      morph.Cipher
+	morphGrade       morph.Grade
+	portalAddr       string
+	tlsConfig        *tls.Config
+	datagramOverhead int
 
 	runCtx    context.Context
 	cancelRun context.CancelFunc
@@ -53,6 +65,37 @@ func NewEgressServer(ctx context.Context, config *EgressConfig) (*EgressServer, 
 	if config.GetAddress() == "" || config.GetPort() == 0 {
 		return nil, errors.New("nowhere: missing server")
 	}
+	// An omitted net is QUIC, the Nowhere 3 egress default, so existing
+	// configurations keep dialing over UDP. nowhereV3Net maps an omitted value
+	// to the Portal listener default (tcp), so the egress default is applied
+	// before that resolution.
+	requestedNet := config.GetNet()
+	if requestedNet == "" {
+		requestedNet = nowhereV3NetUDP
+	}
+	netName, err := nowhereV3Net(requestedNet)
+	if err != nil {
+		return nil, errors.New("nowhere: egress net").Base(err)
+	}
+	morphCipher, err := nowhereV3MorphCipher(config.GetCipher())
+	if err != nil {
+		return nil, errors.New("nowhere: cipher").Base(err)
+	}
+	morphGrade, err := nowhereV3MorphGrade(config.GetGrade())
+	if err != nil {
+		return nil, errors.New("nowhere: grade").Base(err)
+	}
+	morphOn := resolveNowhereMorph(config.Morph, StackNw3)
+	// Validate Nowhere 3.5 runtime env settings at construction time so a typo
+	// fails config load instead of looping forever in run().
+	if _, err := nwruntime.Load(config.GetPassword(), morphOn && netName == nowhereV3NetUDP); err != nil {
+		return nil, errors.New("nowhere: egress runtime").Base(err)
+	}
+	if morphOn && netName == nowhereV3NetTCP {
+		if err := morph.ValidateTCPPreludeEnv(); err != nil {
+			return nil, errors.New("nowhere: egress runtime").Base(err)
+		}
+	}
 	v := core.MustFromContext(ctx)
 	raw := v.GetFeature(routing.DispatcherType())
 	dispatcher, _ := raw.(routing.Dispatcher)
@@ -69,26 +112,36 @@ func NewEgressServer(ctx context.Context, config *EgressConfig) (*EgressServer, 
 	if err != nil {
 		return nil, err
 	}
-	morphOn := resolveNowhereMorph(config.Morph, StackNw3)
-	var morphKeys *morph.Keys
-	if morphOn {
-		keys := nowhereV3MorphKeys(config.GetPassword())
-		morphKeys = &keys
+	morphKeys, err := nowhereV3DeriveMorphKeys(config.GetPassword(), morphCipher, morphGrade, morphOn && netName == nowhereV3NetUDP)
+	if err != nil {
+		return nil, errors.New("nowhere: morph keys").Base(err)
 	}
 	endpoint := &Endpoint{
 		Address: config.GetAddress(),
 		Port:    config.GetPort(),
 	}
 	carrierDialer := xrayDialer{system: true}
-	dialQUIC := func(dialCtx context.Context) (qio.Conn, error) {
-		return dialNowhereV3QUICCarrier(dialCtx, carrierDialer.DialPacket, endpoint.hostport(), tlsConfig, morphKeys)
+	server := &EgressServer{
+		config:           config,
+		ctx:              ctx,
+		upstream:         &nw3Upstream{dispatcher: dispatcher, tag: tag},
+		morph:            morphOn,
+		morphCipher:      morphCipher,
+		morphGrade:       morphGrade,
+		portalAddr:       endpoint.hostport(),
+		tlsConfig:        tlsConfig,
+		datagramOverhead: nowhereV3DatagramOverhead(morphOn, netName),
 	}
-	return &EgressServer{
-		config:   config,
-		ctx:      ctx,
-		dialQUIC: dialQUIC,
-		upstream: &nw3Upstream{dispatcher: dispatcher, tag: tag},
-	}, nil
+	if netName == nowhereV3NetUDP {
+		server.dialQUIC = func(dialCtx context.Context) (qio.Conn, error) {
+			return dialNowhereV3QUICCarrier(dialCtx, carrierDialer.DialPacket, endpoint.hostport(), tlsConfig, morphKeys)
+		}
+	} else {
+		// The vendored Egress derives the Morph keys, wraps the socket below
+		// TLS and performs the TLS 1.3 handshake itself.
+		server.dialTCP = carrierDialer.DialTCP
+	}
+	return server, nil
 }
 
 func (s *EgressServer) Network() []xnet.Network { return nil }
@@ -97,11 +150,12 @@ func (s *EgressServer) Process(ctx context.Context, network xnet.Network, conn s
 	return errors.New("nowhere: egress does not accept inbound connections")
 }
 
-// Start launches the registration loop. The loop owns one registration at a
-// time: egress.Run dials the Portal, registers, and serves flows until the
-// connection drops. Every drop returns here, waits out the cooldown, and dials
-// again, so a restarted Portal or a stolen exit is picked up without operator
-// action.
+// Start launches the registration loop. The loop owns the registration:
+// egress.Run dials the Portal over the configured carrier and serves flows
+// until the connection drops (QUIC) or the TLS supervisor stops. Every stop
+// returns here, waits out the cooldown, and dials again, so a restarted Portal
+// is picked up without operator action. The core owns the per-carrier retry
+// loops, so this loop mostly sees construction errors.
 func (s *EgressServer) Start() error {
 	if s.cancelRun != nil {
 		return nil
@@ -116,25 +170,34 @@ func (s *EgressServer) run(ctx context.Context) {
 	defer close(s.done)
 	for {
 		err := egress.Run(ctx, egress.Config{
-			SharedKey: s.config.GetPassword(),
-			DialQUIC:  s.dialQUIC,
-			Upstream:  s.upstream,
+			SharedKey:        s.config.GetPassword(),
+			Morph:            s.morph,
+			MorphCipher:      s.morphCipher,
+			MorphGrade:       s.morphGrade,
+			PortalAddr:       s.portalAddr,
+			TLS:              s.tlsConfig,
+			DialQUIC:         s.dialQUIC,
+			DialTCP:          s.dialTCP,
+			Upstream:         s.upstream,
+			DatagramOverhead: s.datagramOverhead,
 		})
 		if ctx.Err() != nil {
 			return
 		}
 		switch {
 		case goerrors.Is(err, egress.ErrBusy):
-			errors.LogWarning(context.Background(), "nowhere egress: portal already has an exit registered; retrying")
+			errors.LogWarning(context.Background(), "nowhere egress: portal pending set is full; retrying")
 		case err != nil:
 			errors.LogWarning(context.Background(), "nowhere egress: registration dropped: ", err)
 		default:
 			errors.LogWarning(context.Background(), "nowhere egress: registration closed; reconnecting")
 		}
+		timer := time.NewTimer(nowhereEgressReconnectDelay)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
-		case <-time.After(nowhereEgressReconnectDelay):
+		case <-timer.C:
 		}
 	}
 }

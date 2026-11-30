@@ -119,6 +119,12 @@ func TestValidateNowhereNw2Endpoint(t *testing.T) {
 			t.Fatalf("net %q accepted on nw2", net)
 		}
 	}
+	if err := validateNowhereNw2Endpoint(&Endpoint{Cipher: "aes"}); err == nil {
+		t.Fatal("cipher accepted on nw2")
+	}
+	if err := validateNowhereNw2Endpoint(&Endpoint{Grade: "core"}); err == nil {
+		t.Fatal("grade accepted on nw2")
+	}
 }
 
 func TestValidateNowhereV3Server(t *testing.T) {
@@ -141,6 +147,12 @@ func TestValidateNowhereNw2Server(t *testing.T) {
 	}
 	if err := validateNowhereNw2Server(&ServerConfig{Egress: true}); err == nil {
 		t.Fatal("expected egress rejection")
+	}
+	if err := validateNowhereNw2Server(&ServerConfig{Cipher: "aes"}); err == nil {
+		t.Fatal("expected cipher rejection")
+	}
+	if err := validateNowhereNw2Server(&ServerConfig{Grade: "core"}); err == nil {
+		t.Fatal("expected grade rejection")
 	}
 }
 
@@ -179,13 +191,14 @@ func TestNewServerV3RejectsUnsupportedFields(t *testing.T) {
 		return &ServerConfig{Password: testNw3Key}
 	}
 	for name, mutate := range map[string]func(*ServerConfig){
-		"net":           func(c *ServerConfig) { c.Net = "ws" },
-		"key":           func(c *ServerConfig) { c.Password = "xyz" },
-		"key-length":    func(c *ServerConfig) { c.Password = testNw3Key + "01234567" },
-		"missing-key":   func(c *ServerConfig) { c.Password = "" },
-		"next":          func(c *ServerConfig) { c.Next = &Endpoint{} },
-		"network":       func(c *ServerConfig) { c.Networks = []string{"udp"} },
-		"egress-on-tcp": func(c *ServerConfig) { c.Egress = true },
+		"net":         func(c *ServerConfig) { c.Net = "ws" },
+		"key":         func(c *ServerConfig) { c.Password = "xyz" },
+		"key-length":  func(c *ServerConfig) { c.Password = testNw3Key + "01234567" },
+		"missing-key": func(c *ServerConfig) { c.Password = "" },
+		"next":        func(c *ServerConfig) { c.Next = &Endpoint{} },
+		"network":     func(c *ServerConfig) { c.Networks = []string{"udp"} },
+		"cipher":      func(c *ServerConfig) { c.Cipher = "AES" },
+		"grade":       func(c *ServerConfig) { c.Grade = "full-mask" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			config := base()
@@ -209,6 +222,8 @@ func TestNewClientV3RejectsUnsupportedFields(t *testing.T) {
 	}
 	for name, mutate := range map[string]func(*ClientConfig){
 		"net":        func(c *ClientConfig) { c.Endpoint.Net = "ws" },
+		"cipher":     func(c *ClientConfig) { c.Endpoint.Cipher = "AES" },
+		"grade":      func(c *ClientConfig) { c.Endpoint.Grade = "full-mask" },
 		"password":   func(c *ClientConfig) { c.Endpoint.Password = "" },
 		"key":        func(c *ClientConfig) { c.Endpoint.Password = "xyz" },
 		"key-length": func(c *ClientConfig) { c.Endpoint.Password = testNw3Key + "01234567" },
@@ -343,6 +358,151 @@ func TestNowhereV3MorphOff(t *testing.T) {
 	assertV3TCP(t, handler, echoPort)
 }
 
+// TestNowhereV3TLSEgressForwarding runs a Portal in egress mode over the TCP
+// carrier (Nowhere 3.3): the Vector dials the Portal, the Portal claims one TLS
+// Egress registration per flow, and the Egress client serves the flow through
+// the dispatcher. Since 3.3 a TLS registration carries exactly one flow.
+func TestNowhereV3TLSEgressForwarding(t *testing.T) {
+	echoPort := startTCPEcho(t)
+	serverPort := freePort(t)
+	off := false
+	startV3Portal(t, serverPort, testNw3Key, nowhereV3NetTCP, &off, true, nil)
+	startV3TLSEgress(t, serverPort, testNw3Key, &off)
+	handler := startV3Client(t, serverPort, testNw3Key, nowhereV3NetTCP, &off)
+	assertV3TCP(t, handler, echoPort)
+}
+
+// TestNowhereV3MorphCipherGradeForwarding runs the TCP endpoint pair with the
+// Nowhere 3.5 AES cipher and core grade: both ends must derive the same Morph
+// state from the options, so the flow still round-trips.
+func TestNowhereV3MorphCipherGradeForwarding(t *testing.T) {
+	echoPort := startTCPEcho(t)
+	serverPort := freePort(t)
+	startV3PortalWith(t, serverPort, testNw3Key, nowhereV3NetTCP, nil, false, nil, "aes", "core")
+	handler := startV3ClientWith(t, serverPort, testNw3Key, nowhereV3NetTCP, nil, "aes", "core")
+	assertV3TCP(t, handler, echoPort)
+}
+
+// TestNowhereV3TLSEgressMorphAESCoreForwarding verifies TLS Egress with Nowhere
+// 3.5 Morph enabled using AES-128-CTR and Core grade.
+func TestNowhereV3TLSEgressMorphAESCoreForwarding(t *testing.T) {
+	echoPort := startTCPEcho(t)
+	serverPort := freePort(t)
+	on := true
+	startV3PortalWith(t, serverPort, testNw3Key, nowhereV3NetTCP, &on, true, nil, "aes", "core")
+	startV3TLSEgressWith(t, serverPort, testNw3Key, &on, "aes", "core")
+	handler := startV3ClientWith(t, serverPort, testNw3Key, nowhereV3NetTCP, &on, "aes", "core")
+	assertV3TCP(t, handler, echoPort)
+}
+
+func TestNowhereV3ValidatesCipherGradeWhenMorphOff(t *testing.T) {
+	ctx := newNw3TestContext(t)
+	off := false
+	if _, err := NewServerV3(ctx, &ServerConfig{
+		Password: testNw3Key,
+		Morph:    &off,
+		Cipher:   "invalid",
+	}); err == nil {
+		t.Fatal("expected invalid cipher rejection with morph off on server")
+	}
+	if _, err := NewClientV3(ctx, &ClientConfig{Endpoint: &Endpoint{
+		Address:  "127.0.0.1",
+		Port:     2080,
+		Password: testNw3Key,
+		Morph:    &off,
+		Grade:    "invalid",
+	}}); err == nil {
+		t.Fatal("expected invalid grade rejection with morph off on client")
+	}
+	if _, err := NewEgressServer(ctx, &EgressConfig{
+		Address:  "127.0.0.1",
+		Port:     2080,
+		Password: testNw3Key,
+		Net:      nowhereV3NetTCP,
+		Morph:    &off,
+		Grade:    "invalid",
+	}); err == nil {
+		t.Fatal("expected invalid grade rejection with morph off on egress")
+	}
+}
+
+func TestNowhereV3CarrierScopedPreludeEnvValidation(t *testing.T) {
+	t.Setenv("NOW_MORPH_TCP_PRELUDE", "bogus")
+	t.Setenv("NOW_MORPH_UDP_PRELUDE", "fade")
+	ctx := newNw3TestContext(t)
+	on := true
+	off := false
+
+	if _, err := NewClientV3(ctx, &ClientConfig{Endpoint: &Endpoint{
+		Address:  "127.0.0.1",
+		Port:     2080,
+		Password: testNw3Key,
+		Net:      nowhereV3NetTCP,
+		Morph:    &on,
+	}}); err == nil {
+		t.Fatal("expected invalid TCP prelude rejection on TCP client")
+	}
+	if _, err := NewEgressServer(ctx, &EgressConfig{
+		Address:  "127.0.0.1",
+		Port:     2080,
+		Password: testNw3Key,
+		Net:      nowhereV3NetTCP,
+		Morph:    &on,
+	}); err == nil {
+		t.Fatal("expected invalid TCP prelude rejection on TCP egress")
+	}
+	// UDP client does not consume NOW_MORPH_TCP_PRELUDE.
+	c, err := NewClientV3(ctx, &ClientConfig{Endpoint: &Endpoint{
+		Address:  "127.0.0.1",
+		Port:     2080,
+		Password: testNw3Key,
+		Net:      nowhereV3NetUDP,
+		Morph:    &on,
+	}})
+	if err != nil {
+		t.Fatalf("UDP client unexpectedly rejected TCP prelude env: %v", err)
+	}
+	_ = c.Close()
+	// TCP client with morph off ignores prelude env.
+	cOff, err := NewClientV3(ctx, &ClientConfig{Endpoint: &Endpoint{
+		Address:  "127.0.0.1",
+		Port:     2080,
+		Password: testNw3Key,
+		Net:      nowhereV3NetTCP,
+		Morph:    &off,
+	}})
+	if err != nil {
+		t.Fatalf("morph=off client unexpectedly rejected prelude env: %v", err)
+	}
+	_ = cOff.Close()
+}
+
+func TestUDPPipeCloseDrainsAndRejectsWrites(t *testing.T) {
+	p := newUDPPipe()
+	c := p.netConn()
+	if _, err := c.Write([]byte("queued-up")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.WriteTo([]byte("queued-down"), nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(p.uplink) != 1 || len(p.downlink) != 1 {
+		t.Fatalf("unexpected queue depths: up=%d down=%d", len(p.uplink), len(p.downlink))
+	}
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if len(p.uplink) != 0 || len(p.downlink) != 0 {
+		t.Fatalf("queues not drained on close: up=%d down=%d", len(p.uplink), len(p.downlink))
+	}
+	if _, err := c.Write([]byte("after-close")); err == nil {
+		t.Fatal("expected write after close error")
+	}
+	if _, err := p.WriteTo([]byte("after-close"), nil); err == nil {
+		t.Fatal("expected WriteTo after close error")
+	}
+}
+
 // newNw3TestContext returns a context carrying a Xray instance, which is what
 // the nw3 constructors read the dispatcher and policy manager from.
 func newNw3TestContext(t *testing.T) context.Context {
@@ -370,6 +530,12 @@ const xrayKey core.XrayKey = 1
 // the Nowhere 3 default (on); networks restricts the inbound listener.
 func startV3Portal(t *testing.T, port int, password, net string, morph *bool, egress bool, networks []string) {
 	t.Helper()
+	startV3PortalWith(t, port, password, net, morph, egress, networks, "", "")
+}
+
+// startV3PortalWith adds the Nowhere 3.5 Morph cipher and grade.
+func startV3PortalWith(t *testing.T, port int, password, net string, morph *bool, egress bool, networks []string, cipher, grade string) {
+	t.Helper()
 	inst, err := core.New(&core.Config{
 		App: []*serial.TypedMessage{
 			serial.ToTypedMessage(&dispatcher.Config{}),
@@ -389,6 +555,8 @@ func startV3Portal(t *testing.T, port int, password, net string, morph *bool, eg
 				Morph:    morph,
 				Egress:   egress,
 				Networks: networks,
+				Cipher:   cipher,
+				Grade:    grade,
 			}),
 		}},
 		Outbound: []*core.OutboundHandlerConfig{{
@@ -409,6 +577,12 @@ func startV3Portal(t *testing.T, port int, password, net string, morph *bool, eg
 // nil keeps the Nowhere 3 default (on).
 func startV3Client(t *testing.T, port int, password, net string, morph *bool) outbound.Handler {
 	t.Helper()
+	return startV3ClientWith(t, port, password, net, morph, "", "")
+}
+
+// startV3ClientWith adds the Nowhere 3.5 Morph cipher and grade.
+func startV3ClientWith(t *testing.T, port int, password, net string, morph *bool, cipher, grade string) outbound.Handler {
+	t.Helper()
 	inst, err := core.New(&core.Config{
 		App: []*serial.TypedMessage{
 			serial.ToTypedMessage(&dispatcher.Config{}),
@@ -424,6 +598,8 @@ func startV3Client(t *testing.T, port int, password, net string, morph *bool) ou
 				Password:      password,
 				Net:           net,
 				Morph:         morph,
+				Cipher:        cipher,
+				Grade:         grade,
 				AllowInsecure: true,
 			}}),
 		}},
@@ -440,6 +616,53 @@ func startV3Client(t *testing.T, port int, password, net string, morph *bool) ou
 		t.Fatal("missing nowhere outbound")
 	}
 	return handler
+}
+
+// startV3TLSEgress brings up a Nowhere 3 Egress client dialing the Portal on
+// port over the TLS carrier. The QUIC helper lives in nw3_quic_test.go.
+func startV3TLSEgress(t *testing.T, port int, password string, morph *bool) {
+	t.Helper()
+	startV3TLSEgressWith(t, port, password, morph, "", "")
+}
+
+func startV3TLSEgressWith(t *testing.T, port int, password string, morph *bool, cipher, grade string) {
+	t.Helper()
+	inst, err := core.New(&core.Config{
+		App: []*serial.TypedMessage{
+			serial.ToTypedMessage(&dispatcher.Config{}),
+			serial.ToTypedMessage(&proxyman.InboundConfig{}),
+			serial.ToTypedMessage(&proxyman.OutboundConfig{}),
+			serial.ToTypedMessage(&policy.Config{}),
+		},
+		Inbound: []*core.InboundHandlerConfig{{
+			Tag: "nw-egress",
+			ReceiverSettings: serial.ToTypedMessage(&proxyman.ReceiverConfig{
+				PortList: &xnet.PortList{Range: []*xnet.PortRange{xnet.SinglePortRange(0)}},
+				Listen:   xnet.NewIPOrDomain(xnet.LocalHostIP),
+			}),
+			ProxySettings: serial.ToTypedMessage(&EgressConfig{
+				Address:       "127.0.0.1",
+				Port:          uint32(port),
+				Password:      password,
+				Net:           nowhereV3NetTCP,
+				Morph:         morph,
+				Cipher:        cipher,
+				Grade:         grade,
+				AllowInsecure: true,
+			}),
+		}},
+		Outbound: []*core.OutboundHandlerConfig{{
+			Tag:           "direct",
+			ProxySettings: serial.ToTypedMessage(&freedom.Config{}),
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := inst.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = inst.Close() })
 }
 
 func assertV3TCP(t *testing.T, handler outbound.Handler, port int) {
