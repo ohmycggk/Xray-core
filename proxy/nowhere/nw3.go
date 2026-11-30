@@ -175,8 +175,12 @@ func buildNowhereV3ClientTLS(ep *Endpoint) (*tls.Config, error) {
 		ClientSessionCache: nil,
 		InsecureSkipVerify: ep.GetAllowInsecure(),
 	}
-	if pin := ep.GetPin(); pin != "" {
-		verify, err := nw2wire.PeerCertificatePinVerifier(pin)
+	parsedPin, err := nw2wire.ParseCertificatePin(ep.GetPin())
+	if err != nil {
+		return nil, err
+	}
+	if parsedPin != "" {
+		verify, err := nw2wire.PeerCertificatePinVerifier(parsedPin)
 		if err != nil {
 			return nil, err
 		}

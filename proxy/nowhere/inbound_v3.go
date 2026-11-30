@@ -51,6 +51,8 @@ type ServerV3 struct {
 	closeOnce sync.Once
 	closeErr  error
 
+	lifecycleMu  sync.Mutex
+	closed       bool
 	started      bool
 	serveCancel  context.CancelFunc
 	serveDone    chan struct{}
@@ -201,55 +203,73 @@ func (s *ServerV3) Process(ctx context.Context, network xnet.Network, conn stat.
 }
 
 func (s *ServerV3) Start() error {
-	select {
-	case <-s.closing:
+	s.lifecycleMu.Lock()
+	if s.closed {
+		s.lifecycleMu.Unlock()
 		return stdnet.ErrClosed
-	default:
 	}
 	if s.started {
+		s.lifecycleMu.Unlock()
 		return nil
 	}
 	s.started = true
-	logNowhereV3PortalFingerprint(core.ToBackgroundDetachedContext(s.ctx), s.tlsConfig)
 	serveCtx, serveCancel := context.WithCancel(s.ctx)
+	serveDone := make(chan struct{})
 	s.serveCancel = serveCancel
-	s.serveDone = make(chan struct{})
+	s.serveDone = serveDone
+	s.lifecycleMu.Unlock()
+
+	logNowhereV3PortalFingerprint(core.ToBackgroundDetachedContext(s.ctx), s.tlsConfig)
 	if s.net == nowhereV3NetTCP {
 		go func() {
-			defer close(s.serveDone)
+			defer close(serveDone)
 			_ = s.portal.Serve(serveCtx, &pushedListener{addr: s.tcpListenAddr(), conns: s.tcpConns, closed: s.closing})
 		}()
 		return nil
 	}
-	if s.listenPort == 0 {
+	rollback := func() {
 		serveCancel()
-		close(s.serveDone)
+		close(serveDone)
+		s.lifecycleMu.Lock()
+		s.started = false
+		s.serveCancel = nil
+		s.serveDone = nil
+		s.lifecycleMu.Unlock()
+	}
+	if s.listenPort == 0 {
+		rollback()
 		return errors.New("nowhere: quic transport requires an inbound listen port")
 	}
 	packetConn, err := udpCarrierSocket(core.ToBackgroundDetachedContext(s.ctx), udpListenAddr(s.listenAddr, s.listenPort), s.sockopt)
 	if err != nil {
-		serveCancel()
-		close(s.serveDone)
+		rollback()
 		return errors.New("nowhere: failed to listen QUIC").Base(err)
 	}
 	keys, err := nowhereV3DeriveMorphKeys(s.sharedKey, s.morphCipher, s.morphGrade, s.morph)
 	if err != nil {
 		_ = packetConn.Close()
-		serveCancel()
-		close(s.serveDone)
+		rollback()
 		return errors.New("nowhere: morph keys").Base(err)
 	}
 	quicListener, err := listenNowhereV3QUIC(serveCtx, packetConn, s.tlsConfig, keys)
 	if err != nil {
 		_ = packetConn.Close()
-		serveCancel()
-		close(s.serveDone)
+		rollback()
 		return errors.New("nowhere: failed to listen QUIC").Base(err)
+	}
+	s.lifecycleMu.Lock()
+	if s.closed {
+		s.lifecycleMu.Unlock()
+		_ = quicListener.Close()
+		_ = packetConn.Close()
+		close(serveDone)
+		return stdnet.ErrClosed
 	}
 	s.quicListener = quicListener
 	s.packetConn = packetConn
+	s.lifecycleMu.Unlock()
 	go func() {
-		defer close(s.serveDone)
+		defer close(serveDone)
 		_ = s.portal.ServeQUIC(serveCtx, quicListener)
 	}()
 	return nil
@@ -258,20 +278,32 @@ func (s *ServerV3) Start() error {
 func (s *ServerV3) Close() error {
 	s.closeOnce.Do(func() {
 		close(s.closing)
-		if s.serveCancel != nil {
-			s.serveCancel()
+		s.lifecycleMu.Lock()
+		s.closed = true
+		serveCancel := s.serveCancel
+		serveDone := s.serveDone
+		quicListener := s.quicListener
+		packetConn := s.packetConn
+		s.serveCancel = nil
+		s.serveDone = nil
+		s.quicListener = nil
+		s.packetConn = nil
+		s.lifecycleMu.Unlock()
+
+		if serveCancel != nil {
+			serveCancel()
 		}
 		var errs []error
-		if s.quicListener != nil {
-			if err := s.quicListener.Close(); err != nil && !goerrors.Is(err, stdnet.ErrClosed) {
+		if quicListener != nil {
+			if err := quicListener.Close(); err != nil && !goerrors.Is(err, stdnet.ErrClosed) {
 				errs = append(errs, err)
 			}
 		}
-		if s.serveDone != nil {
-			<-s.serveDone
+		if serveDone != nil {
+			<-serveDone
 		}
-		if s.packetConn != nil {
-			if err := s.packetConn.Close(); err != nil && !goerrors.Is(err, stdnet.ErrClosed) {
+		if packetConn != nil {
+			if err := packetConn.Close(); err != nil && !goerrors.Is(err, stdnet.ErrClosed) {
 				errs = append(errs, err)
 			}
 		}

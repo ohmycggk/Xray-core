@@ -20,6 +20,7 @@ import (
 	"github.com/xtls/xray-core/proxy/freedom"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/pipe"
+	"google.golang.org/protobuf/proto"
 
 	_ "github.com/xtls/xray-core/app/proxyman/inbound"
 	_ "github.com/xtls/xray-core/app/proxyman/outbound"
@@ -500,6 +501,68 @@ func TestUDPPipeCloseDrainsAndRejectsWrites(t *testing.T) {
 	}
 	if _, err := p.WriteTo([]byte("after-close"), nil); err == nil {
 		t.Fatal("expected WriteTo after close error")
+	}
+}
+
+func TestNowhereV3PinNoneAndProtoRoundTrip(t *testing.T) {
+	ctx := newNw3TestContext(t)
+	c, err := NewClientV3(ctx, &ClientConfig{Endpoint: &Endpoint{
+		Address:  "127.0.0.1",
+		Port:     2080,
+		Password: testNw3Key,
+		Pin:      "none",
+	}})
+	if err != nil {
+		t.Fatalf("pin=none unexpectedly failed: %v", err)
+	}
+	_ = c.Close()
+
+	if _, err := NewClientV3(ctx, &ClientConfig{Endpoint: &Endpoint{
+		Address:  "127.0.0.1",
+		Port:     2080,
+		Password: testNw3Key,
+		Pin:      "BAD",
+	}}); err == nil {
+		t.Fatal("expected invalid pin rejection")
+	}
+
+	epIn := &Endpoint{Address: "127.0.0.1", Port: 443, Password: testNw3Key, Net: "udp", Cipher: "aes", Grade: "core"}
+	epRaw, err := proto.Marshal(epIn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var epOut Endpoint
+	if err := proto.Unmarshal(epRaw, &epOut); err != nil {
+		t.Fatal(err)
+	}
+	if epOut.GetNet() != "udp" || epOut.GetCipher() != "aes" || epOut.GetGrade() != "core" {
+		t.Fatalf("endpoint proto round-trip mismatch: %+v", &epOut)
+	}
+
+	scIn := &ServerConfig{Password: testNw3Key, Net: "tcp", Egress: true, Cipher: "aes", Grade: "core"}
+	scRaw, err := proto.Marshal(scIn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var scOut ServerConfig
+	if err := proto.Unmarshal(scRaw, &scOut); err != nil {
+		t.Fatal(err)
+	}
+	if !scOut.GetEgress() || scOut.GetNet() != "tcp" || scOut.GetCipher() != "aes" || scOut.GetGrade() != "core" {
+		t.Fatalf("server proto round-trip mismatch: %+v", &scOut)
+	}
+
+	ecIn := &EgressConfig{Address: "127.0.0.1", Port: 443, Password: testNw3Key, Net: "tcp", Cipher: "aes", Grade: "core"}
+	ecRaw, err := proto.Marshal(ecIn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ecOut EgressConfig
+	if err := proto.Unmarshal(ecRaw, &ecOut); err != nil {
+		t.Fatal(err)
+	}
+	if ecOut.GetNet() != "tcp" || ecOut.GetCipher() != "aes" || ecOut.GetGrade() != "core" {
+		t.Fatalf("egress proto round-trip mismatch: %+v", &ecOut)
 	}
 }
 

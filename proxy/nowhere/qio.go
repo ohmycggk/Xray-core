@@ -359,9 +359,12 @@ func listenNowhereV3QUIC(ctx context.Context, packetConn stdnet.PacketConn, tlsC
 		return nil, err
 	}
 	ql := &qioListener{listener: listener, tr: tr, gate: gate}
+	ready := make(chan struct{})
 	ql.stopCtx = context.AfterFunc(ctx, func() {
+		<-ready
 		_ = ql.Close()
 	})
+	close(ready)
 	return ql, nil
 }
 

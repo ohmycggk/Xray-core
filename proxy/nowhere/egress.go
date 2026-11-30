@@ -47,9 +47,11 @@ type EgressServer struct {
 	tlsConfig        *tls.Config
 	datagramOverhead int
 
-	runCtx    context.Context
-	cancelRun context.CancelFunc
-	done      chan struct{}
+	lifecycleMu sync.Mutex
+	closed      bool
+	runCtx      context.Context
+	cancelRun   context.CancelFunc
+	done        chan struct{}
 
 	closeOnce sync.Once
 }
@@ -157,17 +159,29 @@ func (s *EgressServer) Process(ctx context.Context, network xnet.Network, conn s
 // is picked up without operator action. The core owns the per-carrier retry
 // loops, so this loop mostly sees construction errors.
 func (s *EgressServer) Start() error {
+	s.lifecycleMu.Lock()
+	if s.closed {
+		s.lifecycleMu.Unlock()
+		return stdnet.ErrClosed
+	}
 	if s.cancelRun != nil {
+		s.lifecycleMu.Unlock()
 		return nil
 	}
-	s.runCtx, s.cancelRun = context.WithCancel(s.ctx)
-	s.done = make(chan struct{})
-	go s.run(s.runCtx)
+	runCtx, cancelRun := context.WithCancel(s.ctx)
+	done := make(chan struct{})
+	s.runCtx = runCtx
+	s.cancelRun = cancelRun
+	s.done = done
+	s.lifecycleMu.Unlock()
+	go func() {
+		defer close(done)
+		s.run(runCtx)
+	}()
 	return nil
 }
 
 func (s *EgressServer) run(ctx context.Context) {
-	defer close(s.done)
 	for {
 		err := egress.Run(ctx, egress.Config{
 			SharedKey:        s.config.GetPassword(),
@@ -204,11 +218,16 @@ func (s *EgressServer) run(ctx context.Context) {
 
 func (s *EgressServer) Close() error {
 	s.closeOnce.Do(func() {
-		if s.cancelRun != nil {
-			s.cancelRun()
+		s.lifecycleMu.Lock()
+		s.closed = true
+		cancelRun := s.cancelRun
+		done := s.done
+		s.lifecycleMu.Unlock()
+		if cancelRun != nil {
+			cancelRun()
 		}
-		if s.done != nil {
-			<-s.done
+		if done != nil {
+			<-done
 		}
 	})
 	return nil
